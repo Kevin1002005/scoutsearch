@@ -795,7 +795,8 @@ router.post('/refresh', authenticateToken, async (req, res) => {
   };
   refreshRunning = true;
   runImport(refreshSources())
-    .then((worked) => finish(worked))
+    // worked: every source worked. If one didn't, Opportunities says the check had a problem (Discovery.jsx)
+    .then((report) => finish(report.everythingWorked))
     .catch((err) => {
       console.error('refresh import failed:', err);
       return finish(false);

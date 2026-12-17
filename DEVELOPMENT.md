@@ -401,10 +401,11 @@ The importer (`backend/src/import-jobs.ts`) pulls listings from these sources, l
 How it behaves:
 
 - New and changed listings are saved to the `jobs` table, and listings a company has taken down are closed. If one company's board can't be reached, only that company's existing jobs are left as they are.
+- Company boards are read a few at a time. If a hiring site answers "too many requests" (HTTP 429), the importer pauses, then asks more slowly. If the site keeps refusing, the remaining boards are left for later instead of asked again. Workable is always read slowly: 2 boards at a time, one new call a second.
 - Only jobs in the US, or that might be, are kept.
 - Adzuna and JSearch jobs stay listed for 14 days after they last appear in a search, because each search only returns the newest results.
 - After each import, `ai-tags.ts` has the AI model tag new jobs with the majors and skills they fit, the years of experience they ask for, and their must-have skills. Best fit uses these tags. Only public job posts are sent to the AI, never anything about a student.
-- `--quick` runs only the sources with no daily limit (the same ones the Refresh button uses). Without `--skip-unset`, a source with no key is skipped and the run exits with an error code, so the gap gets noticed.
+- `--quick` runs only the sources with no daily limit (the same ones the Refresh button uses). Without `--skip-unset`, a source with no key is skipped and listed as failed in the summary at the end of the log, so the gap gets noticed.
 - The live site shows whatever is in the `jobs` table, so run an import before a demo.
 
 To add a company, add it to the list at the top of its source's file in `backend/src/job-sources/`. To find many at once, run `npm run find-boards`. It looks through the GitHub lists for links to company job boards, checks that each board still exists, and saves them to `found-boards.json`. It needs no keys and doesn't touch the database. Run it every few weeks and commit the file.
@@ -416,7 +417,14 @@ To add a company, add it to the list at the top of its source's file in `backend
 - **Every 6 hours:** a quick run (sources with no daily limit).
 - **Daily at 10:43 UTC** (about 6 AM in Boston): a full run, including Adzuna.
 
-Every run reads the committed `found-boards.json`. To turn the workflow on in this repo or a fork:
+Every run reads the committed `found-boards.json`.
+
+A run only fails (a red X in the Actions tab) when a database call fails or no source saved anything. A source or a few company boards failing doesn't fail the run: their existing jobs stay listed, and the next run tries again. At the end of every run:
+
+- **Second try:** the Lever, Ashby, and Workable boards that failed are tried again, one at a time. After a "too many requests" answer, the importer waits as long as the site asks, or else 30 seconds, then 60. Each board gets at most 3 tries, and the whole second try stops after 10 minutes.
+- **Summary:** the log ends with one line per source: jobs saved and closed, boards that failed, and what the second try did. Read it now and then, because a run can pass while one source fails every time (JSearch does once its monthly limit is used up).
+
+To turn the workflow on in this repo or a fork:
 
 1. **Actions** tab: if GitHub asks, turn workflows on.
 2. **Settings → Secrets and variables → Actions → Secrets:** add `SUPABASE_URL` and `SUPABASE_SECRET_KEY`, plus any of `ADZUNA_APP_ID`, `ADZUNA_APP_KEY`, `USAJOBS_API_KEY`, `USAJOBS_EMAIL`, `JSEARCH_API_KEY` (or `OPENWEBNINJA_API_KEY`), and `AI_API_KEY`. Sources without a key are left out.

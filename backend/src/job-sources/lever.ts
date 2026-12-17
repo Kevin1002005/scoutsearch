@@ -3,8 +3,8 @@
 // docs: https://github.com/lever/postings-api
 import {
   fetchJson, isInternTitle, guessType, htmlToText, listItems, isWebLink, toTime,
-  isGone, isOutsideUS, atMostAtOnce, boardsResult, BOARDS_AT_ONCE,
-  type ImportedJob, type SourceResult,
+  isOutsideUS, boardsResult, readEachBoard, BOARDS_AT_ONCE,
+  type ImportedJob, type SourceResult, type BoardOf, type BoardPace,
 } from './shared.js';
 import { boardsFor } from './found-boards.js';
 
@@ -40,55 +40,54 @@ const SETTINGS: Record<string, ImportedJob['setting']> = {
 };
 
 
+// the sites to read: the hand-picked ones, then the found ones (see greenhouse.ts: same order every run)
+const leverSites = () => boardsFor('lever', SITES.map(({ site, name }) => ({ id: site, name })));
+
+// Lever answers quickly and hasn't said "too many requests" yet, so its sites are read
+// BOARDS_AT_ONCE at a time with no wait. If it ever does, readEachBoard (shared.ts) slows down
+const PACE: BoardPace = { atOnce: BOARDS_AT_ONCE, gapMs: 0 };
+
 export async function fetchLever(): Promise<SourceResult> {
-  // the hand-picked sites, then the found ones (see greenhouse.ts: same order every run)
-  const sites = boardsFor('lever', SITES.map(({ site, name }) => ({ id: site, name })));
-  const jobsBySite: ImportedJob[][] = sites.map(() => []);
-  // the sites whose calls failed this time (their old jobs stay open, see boardsResult)
-  const failed = new Set<string>();
-
-  await atMostAtOnce(sites, BOARDS_AT_ONCE, async ({ id: site, name }, index) => {
-    const jobs = jobsBySite[index]!;
-    try {
-      // Lever sends back a plain list of postings (not wrapped in { jobs: ... })
-      const body = (await fetchJson(
-        `https://api.lever.co/v0/postings/${encodeURIComponent(site)}?mode=json`
-      )) as LeverJob[];
-      // not a list means the answer changed shape, not "no jobs": count it as failed
-      if (!Array.isArray(body)) throw new Error('the answer had no job list');
-
-      for (const job of body) {
-        // same as greenhouse.ts: one job that can't be read (say, a currency code that
-        // makes payText throw) is skipped on its own, instead of losing the rest of the list
-        try {
-          // same safety check as greenhouse.ts: skip a job missing what our table requires
-          if (typeof job.id !== 'string' || typeof job.text !== 'string' || !isWebLink(job.hostedUrl)) {
-            continue;
-          }
-          // a job clearly in another country is skipped (see isOutsideUS in shared.ts)
-          if (isInternTitle(job.text) && !isOutsideUS(job.categories?.location ?? null)) {
-            jobs.push(toImportedJob(job, name));
-          }
-        } catch {
-          console.error(`lever ${site}: skipped one job that couldn't be read`);
-        }
-      }
-    } catch (err) {
-      // the company closed this board: no jobs here now, not a failure (see greenhouse.ts)
-      if (isGone(err)) {
-        console.log(`lever ${site}: no board there any more (npm run find-boards takes it off the list)`);
-        return;
-      }
-      console.error(`lever ${site} failed:`, err);
-      failed.add(site);
-    }
-  });
-
-  // Lever's ids don't say the company, but the link does: jobs.lever.co/<site>/<id>
-  return boardsResult('lever', jobsBySite.flat(), sites.length, failed,
-    (job) => /^https:\/\/jobs\.lever\.co\/([^/?#]+)/i.exec(job.apply_url ?? '')?.[1] ?? '');
+  const sites = leverSites();
+  // failed: the sites whose calls failed this time (their old jobs stay open, see boardsResult)
+  const { jobs, failed } = await readEachBoard('lever', sites, PACE, ({ id, name }) => readLeverBoard(id, name));
+  return boardsResult('lever', jobs, sites.length, failed, leverBoardOf);
 }
 
+// Lever's ids don't say the company, but the link does: jobs.lever.co/<site>/<id>
+export const leverBoardOf: BoardOf = (job) => /^https:\/\/jobs\.lever\.co\/([^/?#]+)/i.exec(job.apply_url ?? '')?.[1] ?? '';
+
+// Reads one Lever site's internships in the US. Throws if the call fails (an HttpError for an error
+// code: a 404 means the board is gone), and the caller decides what that means. fetchLever above
+// uses it, and so does the scheduled import's second try at the end (import-runner.ts).
+// name: the company's name to show (Lever's jobs don't say it), looked up when it isn't given
+export async function readLeverBoard(site: string, name = leverSites().find((board) => board.id === site)?.name ?? site): Promise<ImportedJob[]> {
+  // Lever sends back a plain list of postings (not wrapped in { jobs: ... })
+  const body = (await fetchJson(
+    `https://api.lever.co/v0/postings/${encodeURIComponent(site)}?mode=json`
+  )) as LeverJob[];
+  // not a list means the answer changed shape, not "no jobs": count it as failed
+  if (!Array.isArray(body)) throw new Error('the answer had no job list');
+
+  const jobs: ImportedJob[] = [];
+  for (const job of body) {
+    // same as greenhouse.ts: one job that can't be read (say, a currency code that
+    // makes payText throw) is skipped on its own, instead of losing the rest of the list
+    try {
+      // same safety check as greenhouse.ts: skip a job missing what our table requires
+      if (typeof job.id !== 'string' || typeof job.text !== 'string' || !isWebLink(job.hostedUrl)) {
+        continue;
+      }
+      // a job clearly in another country is skipped (see isOutsideUS in shared.ts)
+      if (isInternTitle(job.text) && !isOutsideUS(job.categories?.location ?? null)) {
+        jobs.push(toImportedJob(job, name));
+      }
+    } catch {
+      console.error(`lever ${site}: skipped one job that couldn't be read`);
+    }
+  }
+  return jobs;
+}
 
 // turns one Lever job into one row for our jobs table
 export function toImportedJob(job: LeverJob, organization: string): ImportedJob {

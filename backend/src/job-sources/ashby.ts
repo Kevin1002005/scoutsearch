@@ -3,8 +3,8 @@
 // docs: https://developers.ashbyhq.com/docs/public-job-posting-api
 import {
   fetchJson, isInternTitle, guessType, guessSetting, guessLevel, isWebLink, toTime,
-  isGone, isOutsideUS, atMostAtOnce, boardsResult, boardInId, BOARDS_AT_ONCE,
-  type ImportedJob, type SourceResult,
+  isOutsideUS, boardsResult, boardInId, readEachBoard, BOARDS_AT_ONCE,
+  type ImportedJob, type SourceResult, type BoardPace,
 } from './shared.js';
 import { boardsFor } from './found-boards.js';
 
@@ -37,39 +37,40 @@ export type AshbyJob = {
 
 const SETTINGS: Record<string, ImportedJob['setting']> = { Remote: 'remote', Hybrid: 'hybrid', OnSite: 'on-site' };
 
+// the boards to read: the hand-picked ones, then the found ones (see greenhouse.ts: same order every run)
+const ashbyBoards = () => boardsFor('ashby', BOARDS.map(({ board, name }) => ({ id: board, name })));
+
+// Ashby answers quickly and hasn't said "too many requests" yet, so its boards are read
+// BOARDS_AT_ONCE at a time with no wait. If it ever does, readEachBoard (shared.ts) slows down
+const PACE: BoardPace = { atOnce: BOARDS_AT_ONCE, gapMs: 0 };
+
 export async function fetchAshby(): Promise<SourceResult> {
-  // the hand-picked boards, then the found ones (see greenhouse.ts: same order every run)
-  const boards = boardsFor('ashby', BOARDS.map(({ board, name }) => ({ id: board, name })));
-  const jobsByBoard: ImportedJob[][] = boards.map(() => []);
-  // the boards whose calls failed this time (their old jobs stay open, see boardsResult)
-  const failed = new Set<string>();
-  await atMostAtOnce(boards, BOARDS_AT_ONCE, async ({ id: board, name }, index) => {
-    const jobs = jobsByBoard[index]!;
+  const boards = ashbyBoards();
+  // failed: the boards whose calls failed this time (their old jobs stay open, see boardsResult)
+  const { jobs, failed } = await readEachBoard('ashby', boards, PACE, ({ id, name }) => readAshbyBoard(id, name));
+  return boardsResult('ashby', jobs, boards.length, failed, boardInId);
+}
+
+// Reads one Ashby board's internships in the US. Throws if the call fails (an HttpError for an error
+// code: a 404 means the board is gone), and the caller decides what that means. fetchAshby above
+// uses it, and so does the scheduled import's second try at the end (import-runner.ts).
+// name: the company's name to show, looked up when it isn't given
+export async function readAshbyBoard(board: string, name = ashbyBoards().find((found) => found.id === board)?.name ?? board): Promise<ImportedJob[]> {
+  const body = (await fetchJson(`https://api.ashbyhq.com/posting-api/job-board/${encodeURIComponent(board)}?includeCompensation=true`)) as { jobs: AshbyJob[] };
+  // no list at all means the answer changed shape, not "no jobs": count it as failed
+  if (!Array.isArray(body?.jobs)) throw new Error('the answer had no job list');
+  const jobs: ImportedJob[] = [];
+  for (const job of body.jobs) {
     try {
-      const body = (await fetchJson(`https://api.ashbyhq.com/posting-api/job-board/${encodeURIComponent(board)}?includeCompensation=true`)) as { jobs: AshbyJob[] };
-      // no list at all means the answer changed shape, not "no jobs": count it as failed
-      if (!Array.isArray(body?.jobs)) throw new Error('the answer had no job list');
-      for (const job of body.jobs) {
-        try {
-          if (typeof job.id !== 'string' || typeof job.title !== 'string' || !isWebLink(job.jobUrl) || job.isListed === false) continue;
-          // a job clearly in another country is skipped (see isOutsideUS in shared.ts)
-          if (isOutsideUS(job.location ?? null)) continue;
-          if (job.employmentType === 'Intern' || isInternTitle(job.title)) jobs.push(toImportedJob(job, board, name));
-        } catch {
-          console.error(`ashby ${board}: skipped one job that couldn't be read`);
-        }
-      }
-    } catch (err) {
-      // the company closed this board: no jobs here now, not a failure (see greenhouse.ts)
-      if (isGone(err)) {
-        console.log(`ashby ${board}: no board there any more (npm run find-boards takes it off the list)`);
-        return;
-      }
-      console.error(`ashby ${board} failed:`, err);
-      failed.add(board);
+      if (typeof job.id !== 'string' || typeof job.title !== 'string' || !isWebLink(job.jobUrl) || job.isListed === false) continue;
+      // a job clearly in another country is skipped (see isOutsideUS in shared.ts)
+      if (isOutsideUS(job.location ?? null)) continue;
+      if (job.employmentType === 'Intern' || isInternTitle(job.title)) jobs.push(toImportedJob(job, board, name));
+    } catch {
+      console.error(`ashby ${board}: skipped one job that couldn't be read`);
     }
-  });
-  return boardsResult('ashby', jobsByBoard.flat(), boards.length, failed, boardInId);
+  }
+  return jobs;
 }
 
 export function toImportedJob(job: AshbyJob, board: string, name: string): ImportedJob {
