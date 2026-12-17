@@ -50,6 +50,10 @@ export function buildIndex(texts: string[]): WordIndex {
 // while a normal student's words took the same time as before and found the same jobs)
 export const SLOW_PASSES = 8;
 
+// How many of a word's parts have their job lists compared (jobsMentioning). A real phrase has a
+// few parts ("machine learning", "ci/cd", "c++"), and its rarest 4 already narrow it down
+const MOST_LISTS = 4;
+
 // What's left of one request's slow reading (in letters), and how many words were skipped for it
 export type SlowChecks = { left: number; skipped: number };
 
@@ -77,10 +81,15 @@ export function jobsMentioning(index: WordIndex, texts: string[], word: string, 
   // checking it would mean reading every job, so it matches nothing
   if (parts.length === 0) return marks;
   // a job has to use EVERY part as a word of its own, so only the jobs on every part's list can
-  // have it: start with the shortest list, and keep the jobs that are on each other list too
-  const lists = parts.map((part) => index.get(part) ?? []).sort((a, b) => a.length - b.length);
+  // have it: start with the shortest list, and keep the jobs that are on each other list too.
+  // new Set drops a part said twice ("on on on" is one list, not three), and only the
+  // MOST_LISTS shortest lists are walked: each walk reads a whole list, and a skill or resume line
+  // made of dozens of common words ("on the to of...") would otherwise walk dozens of lists that
+  // hold nearly every job, on every request (the security review of 2026-12-16). Fewer lists can
+  // only let MORE jobs through, never fewer, and mentions() below still checks each one exactly
+  const lists = [...new Set(parts)].map((part) => index.get(part) ?? []).sort((a, b) => a.length - b.length);
   let candidates = lists[0]!;
-  for (const list of lists.slice(1)) candidates = onBothLists(candidates, list);
+  for (const list of lists.slice(1, MOST_LISTS)) candidates = onBothLists(candidates, list);
   // checking those jobs the slow, exact way reads all of their text. If that's more than this
   // request has left, the word counts as not found (see SLOW_PASSES)
   if (slow) {

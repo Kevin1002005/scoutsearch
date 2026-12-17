@@ -135,11 +135,13 @@ export function isTooMany(err: unknown): boolean {
 export const sleep = (ms: number) => new Promise((done) => setTimeout(done, Math.max(0, ms)));
 
 // A wait in milliseconds from a setting, or fallback if the setting is missing or isn't a number of
-// 0 or more. (Number('abc') is NaN, and a loop that waits NaN milliseconds never ends)
+// 0 or more. (Number('abc') is NaN, and a loop that waits NaN milliseconds never ends.) At most
+// about 24 days: setTimeout treats anything longer as 1 millisecond, which would turn a wait loop
+// into one that checks a thousand times a second
 export function msFromEnv(name: string, fallback: number): number {
   const text = process.env[name]?.trim();
   const value = Number(text);
-  return text && Number.isFinite(value) && value >= 0 ? value : fallback;
+  return text && Number.isFinite(value) && value >= 0 ? Math.min(value, 2_147_483_647) : fallback;
 }
 
 // GET a URL and read the JSON. Throws if the site is down, too slow, answers with an error code

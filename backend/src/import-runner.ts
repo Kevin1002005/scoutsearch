@@ -190,6 +190,11 @@ async function jobsFromOtherSources(name: string): Promise<Set<string> | null> {
       .select('organization, title, apply_url')
       .neq('source', name)
       .neq('source', 'employer')
+      // nor a student's web find: anyone logged in can save one, under whatever company name the
+      // hiring-site account gives itself, so a find saved first could make every list drop that
+      // company's real listing (the security review of 2026-12-16). A list's copy and a web find
+      // of the same job can both show; that's better than the real one going missing
+      .neq('source', 'web')
       .eq('status', 'open')
       .order('id')   // a set order, so no job is missed or read twice between pages
       .range(from, from + 999);
@@ -344,6 +349,15 @@ async function saveJobs(name: string, jobs: ImportedJob[], lastSeenAt: string): 
     console.error(`${name}: skipped ${tooLong} job(s) with an id too long to save`);
     jobs = jobs.filter((job) => Buffer.byteLength(job.external_id) <= 1000);
   }
+  // and a link longer than 500 letters too (isWebLink's limit, which most sources already check):
+  // a student could never save that job to their tracker, whose links are at most 500
+  // (applications.sql), and a huge one could make the whole batch too big to send (the security
+  // review of 2026-12-16)
+  const longLinks = jobs.filter((job) => job.apply_url.length > 500).length;
+  if (longLinks > 0) {
+    console.error(`${name}: skipped ${longLinks} job(s) with a link too long to save`);
+    jobs = jobs.filter((job) => job.apply_url.length <= 500);
+  }
 
   // drop duplicate ids (keep the last one). Postgres refuses to save a batch that
   // has the same job in it twice ("ON CONFLICT DO UPDATE command cannot affect row a second time")
@@ -413,14 +427,20 @@ async function closeOldJobs(name: string, closeBefore: string, keepOpen?: Source
     if (data.length < 1000) break;
   }
   // 100 ids per request, so the address doesn't get too long
+  let closedCount = 0;
   for (let from = 0; from < ids.length; from += 100) {
-    const { error } = await supabase.from('jobs').update({ status: 'closed' }).in('id', ids.slice(from, from + 100));
+    // (the same last_seen_at check again: another import of this source running at the same time,
+    // like Refresh while the scheduled one runs, may have seen one of these since we read it)
+    const { data: closed, error } = await supabase.from('jobs').update({ status: 'closed' })
+      .in('id', ids.slice(from, from + 100)).eq('status', 'open').lt('last_seen_at', closeBefore)
+      .select('id');
     if (error) {
       console.error(`${name}: closing old jobs failed`, error);
       return null;
     }
+    closedCount += closed.length;
   }
-  return ids.length;
+  return closedCount;
 }
 
 

@@ -54,3 +54,15 @@ test('many made-up words stop after SLOW_PASSES times through every job', () => 
   assert.equal(slow.left, 0);
   assert.equal(slow.skipped, pairs.length - SLOW_PASSES);
 });
+
+test('a word made of many parts, or the same part over and over, still finds exactly the right jobs', () => {
+  // (the security review of 2026-12-16: only a word's 4 rarest parts are compared by list now, and
+  // a repeated part counts once. mentions() still checks every job that's left, so the answer is
+  // the same as checking each job the slow way)
+  for (const word of ['c++ developer intern: node.js, machine learning', 'the team, with customer service',
+    'data data data data data data', 'intern intern: node.js', 'for the team with customer service and more',
+    'marketing intern for the team, with customer', 'a u.s. company big data at']) {
+    assert.deepEqual(found(word), texts.flatMap((text, i) => (mentions(text, word) ? [i] : [])), word);
+  }
+  assert.deepEqual(found('marketing intern for the team, with customer'), [2]);
+});

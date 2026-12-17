@@ -314,7 +314,10 @@ router.put('/company', async (req, res) => {
     return res.status(500).json({ error: 'Database error' });
   }
 
-  forgetOpenJobs();
+  // (no forgetOpenJobs() here: the open-jobs list in jobs.ts keeps only jobs columns, and the company
+  // profile reaches students through its own uncached lookup. Emptying the list on every save would
+  // let one employer account, saving over and over, make every student's Opportunities page reload
+  // every open job: the security review of 2026-12-16)
   res.json({ company: { company_name: still.company_name, ...(saved as CompanyRow) } });
 });
 
@@ -476,7 +479,9 @@ async function updateListing(req: Request, res: Response, row: Listing, fields: 
   const { data, error } = await query.select(EMPLOYER_JOB_COLUMNS).maybeSingle();
   if (error) return listingFailure(res, error, 'listing update failed:');
   if (!data) return res.status(409).json(WRITE_CONFLICT);
-  forgetOpenJobs();
+  // the open-jobs list in jobs.ts holds open listings only, so it only needs emptying when this
+  // listing was open or just opened (resume, reopen). A draft's edits never touch it
+  if (row.status === 'open' || fields.status === 'open') forgetOpenJobs();
   return res.json({ job: showListing(data as unknown as Listing), sent_for_review: fields.status === 'pending' });
 }
 
@@ -545,7 +550,8 @@ router.delete('/jobs/:id', mayWriteListing, async (req, res) => {
     .select('id').maybeSingle();
   if (error) return listingFailure(res, error, 'draft delete failed:');
   if (!data) return res.status(409).json(WRITE_CONFLICT);
-  forgetOpenJobs();
+  // (only a listing that was never approved can be deleted, so it was never in jobs.ts's open-jobs
+  // list: nothing to forget there)
   return res.status(204).end();
 });
 

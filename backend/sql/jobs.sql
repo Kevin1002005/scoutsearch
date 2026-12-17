@@ -196,3 +196,22 @@ create trigger jobs_forget_ai_reading_when_post_changes before update on public.
   for each row execute function public.jobs_forget_ai_reading_when_post_changes();
 -- the jobs waiting to be read again, newest first, found quickly
 create index if not exists jobs_waiting_to_be_read_again on public.jobs (posted_at desc) where status = 'open' and ai_tagged_at is not null and ai_version < 2;
+
+-- 11. Added 2026-12-16 (the security review): an import never moves last_seen_at back. Two imports of one
+-- source can run at the same time (someone presses Refresh on the site while the scheduled one runs
+-- on GitHub). Each saves its jobs with the time IT started, so the one that started first would
+-- save an older time over the newer one, and the other import's last step ("close the jobs that
+-- weren't seen since I started", import-runner.ts closeOldJobs) would then close jobs that are
+-- still live. Keeping the newer time means a job either import saw stays open
+create or replace function public.jobs_keep_newest_last_seen()
+returns trigger language plpgsql set search_path = '' as $$
+begin
+  if old.last_seen_at > new.last_seen_at then
+    new.last_seen_at := old.last_seen_at;
+  end if;
+  return new;
+end;
+$$;
+drop trigger if exists jobs_keep_newest_last_seen on public.jobs;
+create trigger jobs_keep_newest_last_seen before update of last_seen_at on public.jobs
+  for each row execute function public.jobs_keep_newest_last_seen();

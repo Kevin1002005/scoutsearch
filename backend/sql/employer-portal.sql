@@ -494,6 +494,12 @@ begin
   if new.status is null or new.status not in ('draft', 'pending') then
     raise exception 'A new employer listing starts as a draft or waiting for review' using errcode = '23514';
   end if;
+  -- the organization students will see is the company name on the owner's account right now,
+  -- read here, not whatever the request sent (the security review of 2026-12-16; see also
+  -- set_employer_status, which brings older drafts up to date when the account is verified)
+  new.organization := coalesce(
+    (select p.company_name from public.profiles p where p.id = new.posted_by and p.role = 'employer'),
+    new.organization);
   new.version := 1;
   new.approved_version := null;
   new.approved_at := null;
@@ -649,6 +655,20 @@ begin
     if seen_company_version is distinct from coalesce(company_version, 0) then
       raise exception 'The company profile changed while you were reading it' using errcode = '40001';
     end if;
+  end if;
+
+  -- verifying: the listings that haven't been approved yet take the company name the admin just
+  -- verified. A listing keeps the name it was drafted under, and an account that isn't verified may
+  -- still rename itself, so without this someone could draft under another organization's name,
+  -- rename back, get verified, and have that other name shown as "Verified employer" (the security
+  -- review of 2026-12-16). Once verified, the name is locked (step 2b), so they stay the same.
+  -- (Changing organization counts as an edit, step 7: an admin approves the new words)
+  if new_status = 'verified' then
+    update public.jobs
+       set organization = company
+     where posted_by = target_id and source = 'employer'
+       and status in ('draft', 'pending', 'rejected')
+       and organization is distinct from company;
   end if;
 
   if new_status <> 'verified' then
@@ -920,6 +940,23 @@ begin
     or (new.status = 'rejected' and old.status <> 'rejected')
     or (new.review_note is distinct from old.review_note and new.review_note = 'Hidden while we check reports')
   ) then
+    return new;
+  end if;
+  -- Changes that aren't the owner's either, and touch nothing this step counts (the security
+  -- review of 2026-12-16):
+  --   - reviewed_by emptied, and nothing else: that's Postgres itself, because the admin who
+  --     reviewed this listing deleted their account (reviewed_by is "on delete set null"). Without
+  --     this, an admin who ever took down a listing of an employer that's now suspended could
+  --     never delete their account: this step refused it, and the whole delete failed with it
+  --   - only the AI reading (ai-tags.ts writes these columns). Without this, tagging two listings of
+  --     one employer at once made the second wait for the profile lock below and fail (NOWAIT)
+  -- ("- array[...]" takes those keys out of the row, so the rest must be exactly the same)
+  if tg_op = 'UPDATE'
+     and (new.reviewed_by is not distinct from old.reviewed_by or new.reviewed_by is null)
+     and (to_jsonb(new) - array['reviewed_by', 'ai_majors', 'ai_skills', 'ai_tagged_at', 'ai_years',
+                                'ai_years_quote', 'ai_must_skills', 'ai_version'])
+       = (to_jsonb(old) - array['reviewed_by', 'ai_majors', 'ai_skills', 'ai_tagged_at', 'ai_years',
+                                'ai_years_quote', 'ai_must_skills', 'ai_version']) then
     return new;
   end if;
 

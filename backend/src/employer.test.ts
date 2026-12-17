@@ -218,6 +218,30 @@ test('employer request: waiting, verified, and suspended employers, and admins, 
   assert.equal(profileOf(staff.id).role, 'admin');
 });
 
+test('employer request: a suspended employer who deleted the account and came back with the same email can\'t ask again', async () => {
+  // the admins' log from the old account (employer_id was emptied when that account was deleted)
+  addRow('admin_actions', { action: 'employer-awaiting', employer_id: null, employer_email: 'Boss@Example.com', created_at: ago(30 * 24 * HOUR) });
+  addRow('admin_actions', { action: 'employer-suspended', employer_id: null, employer_email: 'boss@example.com', created_at: ago(10 * 24 * HOUR) });
+  const returning = newUser('boss@example.com');
+  addProfile(returning.id, { email: returning.email });
+  const answer = await ask(returning.token);
+  assert.equal(answer.status, 409);
+  assert.match(answer.body.error, /suspended/);
+  assert.equal(profileOf(returning.id).role, 'student');
+  assert.equal(companyOf(returning.id), undefined, 'the checkbox time isn\'t saved either');
+
+  // someone else's email isn't affected
+  assert.equal((await ask(student('college').token)).status, 200);
+
+  // and a later decision (an admin lifted it) wins over the older suspension
+  resetFake();
+  addRow('admin_actions', { action: 'employer-suspended', employer_email: 'boss@example.com', created_at: ago(10 * 24 * HOUR) });
+  addRow('admin_actions', { action: 'employer-verified', employer_email: 'boss@example.com', created_at: ago(24 * HOUR) });
+  const lifted = newUser('boss@example.com');
+  addProfile(lifted.id, { email: lifted.email });
+  assert.equal((await ask(lifted.token)).status, 200);
+});
+
 test('employer request: two at the same moment change the account once', async () => {
   const user = student('college');
   const answers = await Promise.all([ask(user.token), ask(user.token)]);

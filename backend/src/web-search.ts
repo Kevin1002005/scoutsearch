@@ -132,7 +132,17 @@ async function askGemini(key: string, model: string, q: string) {
   } catch {
     // not JSON after all: any https links written in the answer still count (without a . or ,
     // that only ends the sentence)
-    for (const match of text.matchAll(/https:\/\/[^\s"'<>)\]]+/g)) if (links.length < 20) links.push({ url: match[0].replace(/[.,;:!?]+$/, '') });
+    // (the link pattern stops at 600 characters: a real posting link is under 500, isWebLink
+    // refuses longer ones later anyway. And the ending is trimmed by a loop, not a regular
+    // expression like /[.,;:!?]+$/: on a link with thousands of those marks in a row, that one tries
+    // every starting place and can freeze the whole server for minutes. The security review of
+    // 2026-12-16; simplifyUrl in job-sources/shared.ts does the same for the same reason)
+    for (const match of text.matchAll(/https:\/\/[^\s"'<>)\]]{1,600}/g)) {
+      if (links.length >= 20) break;
+      let end = match[0].length;
+      while (end > 0 && '.,;:!?'.includes(match[0][end - 1]!)) end--;
+      links.push({ url: match[0].slice(0, end) });
+    }
   }
   const redirects = (answer?.groundingMetadata?.groundingChunks ?? [])
     .map((chunk) => chunk?.web?.uri)
