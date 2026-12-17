@@ -2,8 +2,8 @@
 // company's job widget is public (no key), with descriptions.
 import {
   fetchJson, isInternTitle, guessType, guessSetting, guessLevel, htmlToText, isWebLink, toTime,
-  isGone, isOutsideUS, atMostAtOnce, boardsResult, boardInId, BOARDS_AT_ONCE,
-  type ImportedJob, type SourceResult,
+  isOutsideUS, boardsResult, boardInId, msFromEnv, readEachBoard,
+  type ImportedJob, type SourceResult, type BoardPace,
 } from './shared.js';
 import { boardsFor } from './found-boards.js';
 
@@ -11,6 +11,15 @@ import { boardsFor } from './found-boards.js';
 // to add one, add it here (a wrong name logs "no board there").
 // More are read from found-boards.json (found-boards.ts), which npm run find-boards fills
 const ACCOUNTS = ['huggingface', 'raspberrypi', 'everlaw'];
+
+// How fast we ask Workable. Reading 4 boards at once with no wait, Workable refused 37 of our 38
+// ("HTTP 429", too many requests) in a scheduled run (2026-12-16), so none of their jobs were
+// updated. 38 boards is small, so we read them slowly instead: 2 at a time, and a new call starts
+// at most once a second (38 boards take about 40 seconds). If Workable still says "too many
+// requests", readEachBoard (shared.ts) slows down more, and a board that failed is tried again at
+// the end of the scheduled import (import-runner.ts).
+// The tests set WORKABLE_GAP_MS to 0, so they don't wait
+const PACE: BoardPace = { atOnce: 2, gapMs: msFromEnv('WORKABLE_GAP_MS', 1000) };
 
 // only the fields we use (the real response has more)
 export type WorkableJob = {
@@ -29,37 +38,31 @@ export type WorkableJob = {
 
 export async function fetchWorkable(): Promise<SourceResult> {
   // the hand-picked accounts, then the found ones (see greenhouse.ts: same order every run)
-  const accounts = boardsFor('workable', ACCOUNTS.map((id) => ({ id, name: id }))).map((board) => board.id);
-  const jobsByAccount: ImportedJob[][] = accounts.map(() => []);
-  // the accounts whose calls failed this time (their old jobs stay open, see boardsResult)
-  const failed = new Set<string>();
-  await atMostAtOnce(accounts, BOARDS_AT_ONCE, async (account, index) => {
-    const jobs = jobsByAccount[index]!;
+  const accounts = boardsFor('workable', ACCOUNTS.map((id) => ({ id, name: id })));
+  // failed: the accounts whose calls failed this time (their old jobs stay open, see boardsResult)
+  const { jobs, failed } = await readEachBoard('workable', accounts, PACE, (account) => readWorkableBoard(account.id));
+  return boardsResult('workable', jobs, accounts.length, failed, boardInId);
+}
+
+// Reads one Workable account's internships in the US. Throws if the call fails (an HttpError for an
+// error code: a 404 means the account is gone), and the caller decides what that means. fetchWorkable
+// above uses it, and so does the scheduled import's second try at the end (import-runner.ts)
+export async function readWorkableBoard(account: string): Promise<ImportedJob[]> {
+  const body = (await fetchJson(`https://apply.workable.com/api/v1/widget/accounts/${encodeURIComponent(account)}?details=true`)) as { name?: string; jobs: WorkableJob[] };
+  // no list at all means the answer changed shape, not "no jobs": count it as failed
+  if (!Array.isArray(body?.jobs)) throw new Error('the answer had no job list');
+  const jobs: ImportedJob[] = [];
+  for (const job of body.jobs) {
     try {
-      const body = (await fetchJson(`https://apply.workable.com/api/v1/widget/accounts/${encodeURIComponent(account)}?details=true`)) as { name?: string; jobs: WorkableJob[] };
-      // no list at all means the answer changed shape, not "no jobs": count it as failed
-      if (!Array.isArray(body?.jobs)) throw new Error('the answer had no job list');
-      for (const job of body.jobs) {
-        try {
-          if (typeof job.shortcode !== 'string' || typeof job.title !== 'string' || !isWebLink(job.url)) continue;
-          // a job clearly in another country is skipped (see isOutsideUS in shared.ts)
-          if (isOutsideUS([job.city, job.state, job.country].filter((part) => typeof part === 'string').join(', ') || null)) continue;
-          if (isInternTitle(job.title) || /intern/i.test(job.employment_type ?? '')) jobs.push(toImportedJob(job, account, body.name?.trim() || account));
-        } catch {
-          console.error(`workable ${account}: skipped one job that couldn't be read`);
-        }
-      }
-    } catch (err) {
-      // the company closed this account: no jobs here now, not a failure (see greenhouse.ts)
-      if (isGone(err)) {
-        console.log(`workable ${account}: no board there any more (npm run find-boards takes it off the list)`);
-        return;
-      }
-      console.error(`workable ${account} failed:`, err);
-      failed.add(account);
+      if (typeof job.shortcode !== 'string' || typeof job.title !== 'string' || !isWebLink(job.url)) continue;
+      // a job clearly in another country is skipped (see isOutsideUS in shared.ts)
+      if (isOutsideUS([job.city, job.state, job.country].filter((part) => typeof part === 'string').join(', ') || null)) continue;
+      if (isInternTitle(job.title) || /intern/i.test(job.employment_type ?? '')) jobs.push(toImportedJob(job, account, body.name?.trim() || account));
+    } catch {
+      console.error(`workable ${account}: skipped one job that couldn't be read`);
     }
-  });
-  return boardsResult('workable', jobsByAccount.flat(), accounts.length, failed, boardInId);
+  }
+  return jobs;
 }
 
 export function toImportedJob(job: WorkableJob, account: string, name: string): ImportedJob {

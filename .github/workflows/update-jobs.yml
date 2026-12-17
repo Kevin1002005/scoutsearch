@@ -5,6 +5,11 @@
 #   every 6 hours   the sources with no daily limit (company boards, GitHub lists, NSF, USAJOBS, ...)
 #   once a day      everything, Adzuna too
 #
+# A run only fails (a red X) if a database call fails or nothing at all was saved. One source or a
+# few company boards failing doesn't fail it: their jobs stay listed, the boards that failed are
+# tried once more at the end of the run, and the next run tries again. The log ends with a summary,
+# one line per source, that shows what failed (import-runner.ts).
+#
 # Every run reads the same company boards: the ones in the repo's found-boards.json. (New boards
 # come from running npm run find-boards by hand and committing the file. If a run found boards on
 # its own, the next run, and Refresh on the website, wouldn't read them and would close their jobs.)

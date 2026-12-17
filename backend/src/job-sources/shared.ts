@@ -25,17 +25,25 @@ export type ImportedJob = {
   posted_at: string | null;     // when the company posted it (an ISO time, from toTime), or null
 };
 
-// what each source's fetch function hands back to import-jobs.ts.
+// what each source's fetch function hands back to the importer (import-runner.ts).
 // allFetchesWorked is false if any company's call failed. Then the importer won't close
 // that source's old jobs: a job might only be missing because its company's call failed.
 // keepOpen is for a source that reads many company boards: it says if one of our saved jobs comes
 // from a board whose call failed this time. Those jobs stay open (they might only be missing
-// because of that call), and the importer still closes the source's other old jobs as usual
+// because of that call), and the importer still closes the source's other old jobs as usual.
+// failedBoards and boardCount are for those sources too: the boards whose call failed, out of how
+// many. The scheduled import tries those boards again at the end, and its summary lists them
+// (retryFailedBoards in import-runner.ts)
 export type SourceResult = {
   jobs: ImportedJob[];
   allFetchesWorked: boolean;
   keepOpen?: (job: { external_id: string; apply_url: string | null }) => boolean;
+  failedBoards?: string[];
+  boardCount?: number;
 };
+
+// which board one of our saved jobs came from (boardInId below, or Lever's, which reads the link)
+export type BoardOf = (job: { external_id: string; apply_url: string | null }) => string;
 
 // What a source that reads many company boards hands back (greenhouse.ts, lever.ts, ...).
 // failed: the boards whose call failed or was only partly read, and boardOf: which board one of
@@ -43,16 +51,24 @@ export type SourceResult = {
 // boards' old jobs stay open. If more than half failed, the site itself is probably down: then the
 // whole source counts as failed, and nothing gets closed
 export function boardsResult(
-  source: string, jobs: ImportedJob[], boardCount: number, failed: Set<string>,
-  boardOf: (job: { external_id: string; apply_url: string | null }) => string,
+  source: string, jobs: ImportedJob[], boardCount: number, failed: Set<string>, boardOf: BoardOf,
 ): SourceResult {
   if (failed.size > 0) console.log(`${source}: ${failed.size} of ${boardCount} boards failed, so their old jobs stay open`);
-  const failedNames = new Set([...failed].map((board) => board.toLowerCase()));
   return {
     jobs,
     allFetchesWorked: failed.size <= boardCount / 2,
-    keepOpen: failed.size > 0 ? (job) => failedNames.has(boardOf(job).toLowerCase()) : undefined,
+    keepOpen: keepBoardsOpen(failed, boardOf),
+    // sorted, so the log lists them in the same order every run
+    failedBoards: [...failed].sort(),
+    boardCount,
   };
+}
+
+// keepOpen for some boards: true for a saved job from one of them (ignoring upper/lower case, like
+// boardsFor in found-boards.ts). undefined when there are none, so nothing is kept open
+export function keepBoardsOpen(boards: Iterable<string>, boardOf: BoardOf): SourceResult['keepOpen'] {
+  const names = new Set([...boards].map((board) => board.toLowerCase()));
+  return names.size > 0 ? (job) => names.has(boardOf(job).toLowerCase()) : undefined;
 }
 // the board at the start of an external_id ("stripe:123" -> "stripe"): Greenhouse, Ashby,
 // SmartRecruiters, and Workable all write their ids that way
@@ -86,25 +102,61 @@ export async function readCapped(res: Response, most = MOST_BYTES): Promise<stri
   return new TextDecoder().decode(Buffer.concat(parts));
 }
 
-// GET a URL and read the JSON. Throws if the site is down, too slow, answers with an
-// error code, or sends more than MOST_BYTES, so the caller's try/catch counts it as a failed fetch.
-// waitMs: how long to wait before giving up (web search waits less, so a student isn't left waiting)
+// The error fetchJson and fetchText throw when a site answers with an error code. Its message is
+// only the code ("HTTP 429"), never the URL: some URLs (Adzuna's) have our API key in them, and
+// this message gets printed in the log. retryAfterMs: how long the site asked us to wait before
+// asking again (its Retry-After header, sent with a 429 "too many requests"), or null if it didn't say
+export class HttpError extends Error {
+  status: number;
+  retryAfterMs: number | null;
+  constructor(status: number, retryAfterMs: number | null) {
+    super(`HTTP ${status}`);
+    this.status = status;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+// Reads a Retry-After header into milliseconds from now. It's either a number of seconds ("30")
+// or a date ("Thu, 17 Dec 2026 01:00:00 GMT"). null if it's missing or can't be read
+export function retryAfterMs(header: string | null, now = Date.now()): number | null {
+  const value = header?.trim();
+  if (!value) return null;
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
+  const at = Date.parse(value);
+  return Number.isNaN(at) ? null : Math.max(0, at - now);
+}
+
+// true when a call failed because the site said we asked too much (HTTP 429, "too many requests")
+export function isTooMany(err: unknown): boolean {
+  return err instanceof Error && err.message === 'HTTP 429';
+}
+
+// waits ms milliseconds (right away if it's 0 or less)
+export const sleep = (ms: number) => new Promise((done) => setTimeout(done, Math.max(0, ms)));
+
+// A wait in milliseconds from a setting, or fallback if the setting is missing or isn't a number of
+// 0 or more. (Number('abc') is NaN, and a loop that waits NaN milliseconds never ends)
+export function msFromEnv(name: string, fallback: number): number {
+  const text = process.env[name]?.trim();
+  const value = Number(text);
+  return text && Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
+// GET a URL and read the JSON. Throws if the site is down, too slow, answers with an error code
+// (an HttpError), or sends more than MOST_BYTES, so the caller's try/catch counts it as a failed
+// fetch. waitMs: how long to wait before giving up (web search waits less, so a student isn't left waiting)
 export async function fetchJson(url: string, headers: Record<string, string> = {}, waitMs = 60_000): Promise<unknown> {
   // give up after 60 seconds so one slow site can't hang the whole import.
   // (20 seconds was too short: big boards like Veeva's, with 800+ jobs, take a while to download)
   const res = await fetch(url, { headers, signal: AbortSignal.timeout(waitMs) });
-  if (!res.ok) {
-    // only the status code, not the URL: some URLs (Adzuna's) have our API key in them,
-    // and this message gets printed in the terminal
-    throw new Error(`HTTP ${res.status}`);
-  }
+  if (!res.ok) throw new HttpError(res.status, retryAfterMs(res.headers.get('retry-after')));
   return JSON.parse(await readCapped(res));
 }
 
 // the same as fetchJson, for a page that isn't JSON (speedyapply's README)
 export async function fetchText(url: string, headers: Record<string, string> = {}): Promise<string> {
   const res = await fetch(url, { headers, signal: AbortSignal.timeout(60_000) });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  if (!res.ok) throw new HttpError(res.status, retryAfterMs(res.headers.get('retry-after')));
   return readCapped(res);
 }
 
@@ -133,6 +185,98 @@ export async function atMostAtOnce<T>(items: T[], limit: number, work: (item: T,
 
 // How many company boards each hiring site's source reads at the same time
 export const BOARDS_AT_ONCE = 4;
+
+
+// ---------- Reading every company board of one hiring site ----------
+// How fast a source asks its hiring site (readEachBoard below):
+//   atOnce  how many boards are read at the same time
+//   gapMs   the least time between the starts of two calls, to begin with (0: no wait)
+export type BoardPace = { atOnce: number; gapMs: number };
+
+// What readEachBoard does when the site says "too many requests" (HTTP 429). Workable refused 37 of
+// our 38 boards in one run (2026-12-16), because we kept asking just as fast after it said so:
+//   pauseMs      after a 429, no new call starts for this long, or as long as the site asked (its
+//                Retry-After header), but never longer than mostPauseMs
+//   slowGapMs    after that, the calls are spaced twice as far apart as before (at least slowGapMs)...
+//   mostGapMs    ...but never more than mostGapMs, so a big site (Ashby has about 200 boards) still
+//                takes minutes, not an hour (the workflow gives up after 45 minutes)
+//   giveUpAfter  after this many pauses in a row (no board answered in between), the boards left
+//                aren't asked at all: they count as failed, so their old jobs stay open, and the
+//                scheduled import tries them again at the end (import-runner.ts), once the site has
+//                had a few minutes' rest. Asking more now would only get more refusals
+// Greenhouse has its own version of this (askGreenhouse in greenhouse.ts), since it asks more than
+// once per board. The tests set BOARDS_PAUSE_MS and BOARDS_MOST_GAP_MS to 0, so they don't wait
+export type SlowDown = { pauseMs: number; mostPauseMs: number; slowGapMs: number; mostGapMs: number; giveUpAfter: number };
+export const SLOW_DOWN: SlowDown = {
+  pauseMs: msFromEnv('BOARDS_PAUSE_MS', 15_000),
+  mostPauseMs: 60_000,
+  slowGapMs: 500,
+  mostGapMs: msFromEnv('BOARDS_MOST_GAP_MS', 2000),
+  giveUpAfter: 5,
+};
+
+// Reads every board of one hiring site with read(board), at the pace above. Gives back every
+// board's jobs (in the boards' order, so each run saves them in the same order) and the boards
+// that failed. A board that's gone (404) isn't a failure: the company closed it, so it has no jobs.
+// workable.ts, ashby.ts, and lever.ts use it, and hand what it gives back to boardsResult above
+export async function readEachBoard<B extends { id: string }>(
+  source: string, boards: B[], pace: BoardPace, read: (board: B) => Promise<ImportedJob[]>, slow: SlowDown = SLOW_DOWN,
+): Promise<{ jobs: ImportedJob[]; failed: Set<string> }> {
+  const jobsByBoard: ImportedJob[][] = boards.map(() => []);
+  const failed = new Set<string>();
+  let gapMs = pace.gapMs;
+  let nextAt = 0;          // the earliest time the next call may start
+  let pausedUntil = 0;     // after a 429: no call starts before this
+  let pausesInARow = 0;    // pauses since the last board that answered
+  let notAsked = 0;        // boards left out after giveUpAfter pauses in a row
+
+  await atMostAtOnce(boards, pace.atOnce, async (board, index) => {
+    // wait for this call's turn. Nothing else can run between the check and setting nextAt
+    // (JavaScript does one thing at a time until an "await"), so two calls never start closer
+    // together than gapMs. It checks again after waking up, since a 429 may have come meanwhile
+    for (let waitMs = Math.max(nextAt, pausedUntil) - Date.now(); waitMs > 0; waitMs = Math.max(nextAt, pausedUntil) - Date.now()) {
+      await sleep(waitMs);
+    }
+    if (pausesInARow >= slow.giveUpAfter) {
+      failed.add(board.id);
+      notAsked++;
+      return;
+    }
+    nextAt = Date.now() + gapMs;
+    try {
+      jobsByBoard[index] = await read(board);
+      pausesInARow = 0;
+    } catch (err) {
+      // the company closed this board: no jobs here now, not a failure (see greenhouse.ts)
+      if (isGone(err)) {
+        console.log(`${source} ${board.id}: no board there any more (npm run find-boards takes it off the list)`);
+        pausesInARow = 0;
+        return;
+      }
+      // just the reason ("HTTP 429"), not the whole error: 37 failed boards with a seven-line
+      // trace each made the log very hard to read
+      console.error(`${source} ${board.id} failed: ${(err as Error).message}`);
+      failed.add(board.id);
+      if (!isTooMany(err)) return;
+      const now = Date.now();
+      // the calls already on their way when the site started refusing get a 429 too. Only a refusal
+      // after the last pause is over starts a new pause and spaces the calls out more, so 4 refusals
+      // at the same moment count once (counting each, 4 calls at a time would give up far too soon)
+      if (now >= pausedUntil) {
+        pausesInARow++;
+        gapMs = Math.min(Math.max(gapMs * 2, slow.slowGapMs), slow.mostGapMs);
+      }
+      const askedMs = err instanceof HttpError && err.retryAfterMs !== null ? err.retryAfterMs : slow.pauseMs;
+      pausedUntil = Math.max(pausedUntil, now + Math.min(askedMs, slow.mostPauseMs));
+    }
+  });
+
+  if (notAsked > 0) {
+    console.log(`${source}: the site still said "too many requests" after ${slow.giveUpAfter} pauses in a row, so the ${notAsked} ` +
+      'boards left weren\'t asked this time (the scheduled import tries them again at the end)');
+  }
+  return { jobs: jobsByBoard.flat(), failed };
+}
 
 
 // matches "intern", "interns", "internship(s)", "co-op(s)", "coop(s)".

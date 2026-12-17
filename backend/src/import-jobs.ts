@@ -8,9 +8,9 @@
 // Two options, for the schedule that runs it on its own (.github/workflows/update-jobs.yml):
 //   --quick       only the sources Refresh runs (no daily limits), for the run every few hours
 //   --skip-unset  leave out a source whose key isn't set (JSearch without JSEARCH_API_KEY), instead
-//                 of counting it as failed, so a missing key doesn't make every scheduled run "fail"
+//                 of listing it as failed in the summary at the end of every scheduled run
 // By hand: npm run import-jobs -- --quick   (the -- passes the option through npm)
-import { runImport, refreshSources, SOURCES, keysSet } from './import-runner.js';
+import { runImport, refreshSources, SOURCES, keysSet, whyTheRunFailed, hadProblems } from './import-runner.js';
 // how many older jobs the AI reads again per run (AI_RETAG_PER_RUN, ai-tags.ts)
 import { retagPerRun } from './ai-tags.js';
 
@@ -29,10 +29,19 @@ if (options.includes('--skip-unset')) {
   names = names.filter((name) => !unset.includes(name));
 }
 
-// (this runs on its own computer, GitHub's or yours, so it can also read older jobs again)
-const everythingWorked = await runImport(names, retagPerRun());
+// (this runs on its own computer, GitHub's or yours, so it can also read older jobs again, and
+// take the time to try the company boards that failed once more: retryFailedBoards)
+const report = await runImport(names, retagPerRun(), { retryFailedBoards: true });
 
-// a non-zero exit code tells the terminal (or the schedule) that something went wrong
-if (!everythingWorked) {
+// a non-zero exit code tells the terminal (or the schedule) that something went wrong. Only
+// something serious counts (whyTheRunFailed in import-runner.ts): a source or a few boards failing
+// doesn't, since the summary shows them, their old jobs stay open, and the next run tries again
+const failed = whyTheRunFailed(report);
+if (failed) {
+  console.error(`Result: this run failed: ${failed}`);
   process.exitCode = 1;
+} else {
+  const problems = report.sources.filter(hadProblems).map((source) => source.name);
+  console.log(`Result: the database was updated, so this run passes` +
+    (problems.length > 0 ? ` (some calls failed in ${problems.join(', ')}: see the summary)` : ''));
 }
