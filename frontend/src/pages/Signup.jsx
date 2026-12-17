@@ -13,8 +13,9 @@
 // carry the choice, so it rides along in the address Google sends them back to
 // (/login?next=employer), and employers land on the employer setup
 // (pages/employer/EmployerSetup.jsx) and never see the student guide.
-// (Accounts made with an email and password before this change can still log in
-// on the Log in page.)
+// (Logging in is Google only since 2026-12-06: the Log in page has no email and
+// password form. An old email-and-password account can only log in with Google, and
+// only if its email address is a Google account.)
 // It looks like the About page (same background, top bar, fonts, and button).
 // The styles for this page are in index.css, under "Sign up page" and
 // "Sign up page: role choice".
