@@ -498,3 +498,30 @@ test('import-jobs --quick: every site is down, so nothing is saved and the exit 
   assert.equal(code, 1, output);
   assert.match(output, /Result: this run failed: no source saved any jobs/);
 });
+
+// ---------- D. odd input from a job site (the security review of 2026-12-16) ----------
+
+test('D: a SpeedyApply table with thousands of columns and rows is read quickly, keeping 30 columns', async () => {
+  const { tablesIn } = await import('./job-sources/speedyapply.js');
+  // a real table still reads the same
+  const normal = tablesIn('| Company | Position |\n|---|---|\n| Acme | Data Intern |\n');
+  assert.deepEqual(normal, [{ columns: ['company', 'position'], rows: [{ company: 'Acme', position: 'Data Intern' }] }]);
+  // a first line with 100,000 columns, then 50,000 rows: 5 billion steps before, 1.5 million now
+  const huge = '|' + ' c |'.repeat(100_000) + '\n' + '|\n'.repeat(50_000);
+  const started = Date.now();
+  const tables = tablesIn(huge);
+  assert.ok(Date.now() - started < 5000, `took ${Date.now() - started} ms`);
+  assert.equal(tables[0]!.columns.length, 30);
+  assert.equal(tables[0]!.rows.length, 50_000);
+});
+
+test('D: a wait setting too big for setTimeout is cut down, and one that isn\'t a number falls back', async () => {
+  const { msFromEnv } = await import('./job-sources/shared.js');
+  process.env.TEST_WAIT_MS = '1e10';
+  assert.equal(msFromEnv('TEST_WAIT_MS', 1000), 2_147_483_647);
+  process.env.TEST_WAIT_MS = 'abc';
+  assert.equal(msFromEnv('TEST_WAIT_MS', 1000), 1000);
+  process.env.TEST_WAIT_MS = '250';
+  assert.equal(msFromEnv('TEST_WAIT_MS', 1000), 250);
+  delete process.env.TEST_WAIT_MS;
+});

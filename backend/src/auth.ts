@@ -251,6 +251,31 @@ router.post('/employer-request', async (req, res) => {
     return res.status(429).json({ error: 'You can ask once a day. Please try again tomorrow' });
   }
 
+  // a suspended employer who deleted their account and logged in again with the same Google account
+  // starts over as a student, so the checks above can't see the suspension. The admins' log can:
+  // every decision about an employer keeps the email the account logged in with
+  // (admin_actions.employer_email, employer-portal.sql step 10). If the latest decision for this
+  // email is a suspension, it still stands (the security review of 2026-12-16; the Data Policy
+  // promises "an organization we stopped for breaking our rules can't simply sign up again").
+  // Both spellings of the email are looked up, as saved and in lowercase
+  if (me.email) {
+    const { data: lastDecision, error: decisionError } = await supabase
+      .from('admin_actions')
+      .select('action')
+      .in('employer_email', [...new Set([me.email, me.email.toLowerCase()])])
+      .like('action', 'employer-%')
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (decisionError) {
+      console.error('employer request: admin log lookup failed:', decisionError);
+      return res.status(500).json({ error: 'Database error' });
+    }
+    if (lastDecision?.action === 'employer-suspended') {
+      return res.status(409).json({ error: CANT_ASK.suspended });
+    }
+  }
+
   // when they ticked the box, kept with their company profile (employer_profiles, one row per
   // employer: upsert makes it, or changes only attested_at if it's already there). Saved first:
   // the box was ticked even if the change below finds the account changed in between

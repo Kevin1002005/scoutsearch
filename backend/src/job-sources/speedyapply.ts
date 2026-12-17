@@ -25,6 +25,7 @@ const READMES = [
 // A table is lines that start with "|": the first one is the column names, the second is
 // the "|---|---|" line under them, and the rest are rows
 type Table = { columns: string[]; rows: Record<string, string>[] };
+const MOST_COLUMNS = 30;
 export function tablesIn(markdown: string): Table[] {
   const tables: Table[] = [];
   let table: Table | null = null;
@@ -39,7 +40,10 @@ export function tablesIn(markdown: string): Table[] {
     // part of the text, like "SWE Intern \| Summer", so it doesn't split the cell
     const cells = line.replace(/^\|/, '').replace(/(?<!\\)\|$/, '').split(/(?<!\\)\|/).map((cell) => cell.trim().replace(/\\\|/g, '|'));
     if (!table) {
-      table = { columns: cells.map((cell) => cell.toLowerCase()), rows: [] };
+      // at most MOST_COLUMNS columns (a real table has about 6): every row below gets a spot for
+      // each column, so a first line with thousands of "|" followed by thousands of rows would be
+      // millions of steps, all while the server can't answer anyone (the security review of 2026-12-16)
+      table = { columns: cells.slice(0, MOST_COLUMNS).map((cell) => cell.toLowerCase()), rows: [] };
       tables.push(table);
       continue;
     }

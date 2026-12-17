@@ -226,6 +226,10 @@ router.post('/', async (req, res) => {
       // not one of YOUR rows: that id is taken by someone else's. Say no, without saying whose
       return res.status(409).json({ error: 'That id is taken. Try again.' });
     }
+    // the database's own count (applications.sql step 4) caught one of several saves sent at once
+    if (insertError.code === '23514' && insertError.message?.includes('tracker is full')) {
+      return res.status(400).json({ error: `Your tracker is full (${MOST_PER_STUDENT} jobs). Take some off first.` });
+    }
     console.error('application insert failed:', insertError);
     return res.status(500).json({ error: 'Database error' });
   }

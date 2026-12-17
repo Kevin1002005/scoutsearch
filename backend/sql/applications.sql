@@ -63,3 +63,25 @@ alter table public.applications add column if not exists link text
 alter table public.applications add column if not exists status_detail text not null default ''
   check (char_length(status_detail) <= 200);
 alter table public.applications add column if not exists applied_on date;
+
+-- 4. Added 2026-12-16 (the security review): at most 200 jobs per student, checked here too.
+-- applications.ts counts first so it can say "Your tracker is full", but a burst of saves sent at
+-- the same moment could all be counted before any was saved, and all get in. Here, one save per
+-- student at a time: pg_advisory_xact_lock waits for any other save of this student's to finish
+-- (it's let go when this one ends), then counts. hashtextextended turns the student's id into the
+-- number the lock needs. 23514 is the error code for "a check failed"; the message is how
+-- applications.ts tells it apart from the column checks above
+create or replace function public.applications_at_most_200()
+returns trigger language plpgsql set search_path = '' as $$
+begin
+  perform pg_advisory_xact_lock(hashtextextended('applications:' || new.student_id::text, 0));
+  if (select count(*) from public.applications where student_id = new.student_id) >= 200 then
+    raise exception 'The tracker is full' using errcode = '23514';
+  end if;
+  return new;
+end;
+$$;
+drop trigger if exists applications_at_most_200 on public.applications;
+create trigger applications_at_most_200 before insert on public.applications
+  for each row execute function public.applications_at_most_200();
+revoke execute on function public.applications_at_most_200() from public, anon, authenticated;

@@ -3,7 +3,7 @@
 // docs: https://developers.greenhouse.io/job-board.html
 import {
   fetchJson, isInternTitle, guessType, guessSetting, toDate, toTime, htmlToText, isWebLink,
-  isGone, isOutsideUS, atMostAtOnce, boardsResult, boardInId, BOARDS_AT_ONCE,
+  isGone, isOutsideUS, atMostAtOnce, boardsResult, boardInId, BOARDS_AT_ONCE, msFromEnv,
   type ImportedJob, type SourceResult,
 } from './shared.js';
 import { boardsFor } from './found-boards.js';
@@ -45,10 +45,20 @@ export type GreenhouseJob = {
 
 // 138 jobs with every post was 1.6 MB (Figma, 2026-11-30), so 150 is about 2 MB
 const ONE_CALL_MOST = 150;
+// The most internships read from one board, one call each (a big board, step 2 in fetchGreenhouse).
+// A real company has far fewer; without a limit, one board listing thousands of "interns" could
+// keep Refresh calling for hours (the security review of 2026-12-16)
+const MOST_ONE_BY_ONE = 300;
+// A post's words are cut to this many characters as soon as it's read, so a board's posts aren't
+// all kept whole (up to 40 MB each) until every board is done. storableJob in shared.ts cuts them
+// to 30,000 letters later anyway, so this keeps more than enough
+const MOST_KEPT = 100_000;
 const GAP_MS = 100;               // at most 10 new calls a second, to start with
 const MOST_GAP_MS = 2000;         // ...and never slower than one every 2 seconds
 // how long to wait after the first 429. The tests set GREENHOUSE_WAIT_MS to 0, so they don't wait
-const FIRST_WAIT_MS = Number(process.env.GREENHOUSE_WAIT_MS ?? 30_000);
+// (msFromEnv: a setting that isn't a number falls back to 30 seconds. Number('abc') would be NaN,
+// and the wait loop in askGreenhouse would never end)
+const FIRST_WAIT_MS = msFromEnv('GREENHOUSE_WAIT_MS', 30_000);
 const MOST_TRIES = 4;
 
 // The spacing, shared by every Greenhouse call in one import (times are in milliseconds, like
@@ -141,7 +151,9 @@ export async function fetchGreenhouse(): Promise<SourceResult> {
       const keep = (job: GreenhouseJob) => {
         try {
           if (typeof job?.id !== 'number' || typeof job.title !== 'string' || !isWebLink(job.absolute_url)) return;
-          jobs.push(toImportedJob(job, board));
+          const row = toImportedJob(job, board);
+          if (row.description && row.description.length > MOST_KEPT) row.description = row.description.slice(0, MOST_KEPT);
+          jobs.push(row);
         } catch {
           console.error(`greenhouse ${board}: skipped one job that couldn't be read`);
         }
@@ -160,8 +172,11 @@ export async function fetchGreenhouse(): Promise<SourceResult> {
           if (post) keep(post);
         }
       } else {
-        // one call per internship (only one internship, or a big board)
-        for (const listed of internships) {
+        // one call per internship (only one internship, or a big board), at most MOST_ONE_BY_ONE
+        if (internships.length > MOST_ONE_BY_ONE) {
+          console.log(`greenhouse ${board}: lists ${internships.length} internships, reading the first ${MOST_ONE_BY_ONE}`);
+        }
+        for (const listed of internships.slice(0, MOST_ONE_BY_ONE)) {
           let job: GreenhouseJob;
           try {
             job = (await askGreenhouse(`${boardUrl}/${listed.id}`, pace)) as GreenhouseJob;
